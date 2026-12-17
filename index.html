@@ -1,0 +1,733 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BD Cloud VM — Firefox in WebAssembly</title>
+  <link id="favicon" rel="icon" type="image/webp" href="logo.webp" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+
+  <script>
+    window.coi = { coepCredentialless: () => true };
+  </script>
+  <script src="./coi-serviceworker.js"></script>
+
+  <script>
+    (function () {
+      const PRESETS = {
+        render: 'wss://bdwispserver.onrender.com/',
+        mercury: 'wss://wisp.mercurywork.shop/',
+        anura: 'wss://anura.pro/'
+      };
+
+      let selectedMode = localStorage.getItem('bd_wisp_mode') || 'render';
+      let savedPass = localStorage.getItem('bd_wisp_pass') || '';
+      let customUrl = localStorage.getItem('bd_wisp_custom') || '';
+
+      function getTargetWispUrl() {
+        if (selectedMode === 'custom' && customUrl) {
+          return customUrl.endsWith('/') ? customUrl : customUrl + '/';
+        }
+        if (selectedMode === 'render') {
+          return savedPass
+            ? 'wss://bdwispserver.onrender.com/' + encodeURIComponent(savedPass) + '/'
+            : 'wss://bdwispserver.onrender.com/';
+        }
+        return PRESETS[selectedMode] || PRESETS.mercury;
+      }
+
+      let activeWispUrl = null;
+      let usePuterFallback = false;
+      let setupConfirmed = false;
+      let resolveSetupGate = null;
+      const setupGatePromise = new Promise((resolve) => {
+        resolveSetupGate = resolve;
+      });
+
+      const NativeWebSocket = window.WebSocket;
+      const nativeFetch = window.fetch;
+
+      function testWispServer(url, timeoutMs) {
+        timeoutMs = timeoutMs || 4500;
+        return new Promise((resolve) => {
+          try {
+            const ws = new NativeWebSocket(url);
+            const timer = setTimeout(() => { try { ws.close(); } catch (e) {} resolve(false); }, timeoutMs);
+            ws.onopen = () => { clearTimeout(timer); try { ws.close(); } catch (e) {} resolve(true); };
+            ws.onerror = () => { clearTimeout(timer); resolve(false); };
+          } catch (e) { resolve(false); }
+        });
+      }
+
+      function syncNativeWispInput(url) {
+        const optWisp = document.getElementById('opt-wisp');
+        if (optWisp && url) {
+          optWisp.value = url;
+          optWisp.dispatchEvent(new Event('input', { bubbles: true }));
+          optWisp.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      }
+
+      async function connectRelay() {
+        const badge = document.getElementById('bd-status');
+        const primary = getTargetWispUrl();
+        const queue = [primary, PRESETS.mercury, PRESETS.anura];
+
+        if (badge) {
+          badge.textContent = 'Testing relay...';
+          badge.className = 'status-pill testing';
+        }
+
+        for (const url of queue) {
+          if (!url) continue;
+          const ok = await testWispServer(url);
+          if (ok) {
+            activeWispUrl = url;
+            usePuterFallback = false;
+            syncNativeWispInput(url);
+            if (badge) {
+              badge.textContent = 'Connected: ' + new URL(url).hostname;
+              badge.className = 'status-pill online';
+            }
+            return activeWispUrl;
+          }
+        }
+
+        usePuterFallback = true;
+        if (badge) {
+          badge.textContent = 'Fallback: Puter Relay';
+          badge.className = 'status-pill fallback';
+        }
+        return null;
+      }
+
+      let serverReadyPromise = null;
+
+      window.fetch = async function (input, init) {
+        const reqUrl = typeof input === 'string' ? input : (input && input.url) || '';
+        if (reqUrl.includes('puter') && reqUrl.includes('wisp')) {
+          await setupGatePromise;
+          if (!serverReadyPromise) serverReadyPromise = connectRelay();
+          await serverReadyPromise;
+          if (!usePuterFallback && activeWispUrl) {
+            return new Response(activeWispUrl, { status: 200, headers: { 'Content-Type': 'text/plain' } });
+          }
+        }
+        return nativeFetch.apply(this, arguments);
+      };
+
+      Object.defineProperty(Object.prototype, 'wispUrl', {
+        configurable: true,
+        get() { return !usePuterFallback && activeWispUrl ? activeWispUrl : this._wispUrl; },
+        set(val) { this._wispUrl = val; }
+      });
+
+      window.WebSocket = function (url, protocols) {
+        if (!usePuterFallback && activeWispUrl && typeof url === 'string' && url.includes('puter')) {
+          url = activeWispUrl;
+        }
+        return protocols ? new NativeWebSocket(url, protocols) : new NativeWebSocket(url);
+      };
+      window.WebSocket.prototype = NativeWebSocket.prototype;
+
+      window.addEventListener('DOMContentLoaded', () => {
+        const modal = document.getElementById('setup-modal');
+        const cards = document.querySelectorAll('.relay-option');
+        const extraWrap = document.getElementById('modal-extra-wrap');
+        const extraLabel = document.getElementById('modal-extra-label');
+        const extraInput = document.getElementById('modal-extra-input');
+        const modalStatus = document.getElementById('modal-status');
+        const continueBtn = document.getElementById('modal-continue-btn');
+        const changeServerBtn = document.getElementById('change-server-btn');
+
+        function selectCard(mode) {
+          selectedMode = mode;
+          cards.forEach((c) => {
+            c.classList.toggle('active', c.dataset.mode === mode);
+          });
+
+          if (mode === 'render') {
+            extraWrap.style.display = 'block';
+            extraLabel.textContent = 'Render Server Password (Optional if public)';
+            extraInput.type = 'password';
+            extraInput.placeholder = 'Enter WISP_PASSWORD...';
+            extraInput.value = savedPass;
+          } else if (mode === 'custom') {
+            extraWrap.style.display = 'block';
+            extraLabel.textContent = 'Custom Wisp WebSocket URL';
+            extraInput.type = 'text';
+            extraInput.placeholder = 'wss://your-wisp-server.com/';
+            extraInput.value = customUrl;
+          } else {
+            extraWrap.style.display = 'none';
+          }
+        }
+
+        cards.forEach((card) => {
+          card.addEventListener('click', () => selectCard(card.dataset.mode));
+        });
+
+        selectCard(selectedMode);
+
+        continueBtn.addEventListener('click', async () => {
+          continueBtn.disabled = true;
+          continueBtn.textContent = 'Connecting...';
+          modalStatus.textContent = 'Testing connection to selected relay...';
+          modalStatus.style.color = '#fbbf24';
+
+          localStorage.setItem('bd_wisp_mode', selectedMode);
+          if (selectedMode === 'render') {
+            savedPass = extraInput.value.trim();
+            localStorage.setItem('bd_wisp_pass', savedPass);
+          } else if (selectedMode === 'custom') {
+            customUrl = extraInput.value.trim();
+            if (!customUrl.startsWith('ws://') && !customUrl.startsWith('wss://')) {
+              modalStatus.textContent = 'Please enter a valid ws:// or wss:// URL.';
+              modalStatus.style.color = '#f87171';
+              continueBtn.disabled = false;
+              continueBtn.textContent = 'Connect & Continue';
+              return;
+            }
+            localStorage.setItem('bd_wisp_custom', customUrl);
+          }
+
+          serverReadyPromise = connectRelay();
+          const connectedUrl = await serverReadyPromise;
+
+          if (connectedUrl) {
+            modalStatus.textContent = 'Connected to ' + new URL(connectedUrl).hostname + '!';
+            modalStatus.style.color = '#34d399';
+          } else {
+            modalStatus.textContent = 'Using Puter fallback relay.';
+            modalStatus.style.color = '#60a5fa';
+          }
+
+          if (!setupConfirmed) {
+            setupConfirmed = true;
+            resolveSetupGate();
+          }
+
+          setTimeout(() => {
+            modal.classList.add('hidden');
+            continueBtn.disabled = false;
+            continueBtn.textContent = 'Connect & Continue';
+          }, 350);
+        });
+
+        changeServerBtn.addEventListener('click', () => {
+          modalStatus.textContent = '';
+          modal.classList.remove('hidden');
+        });
+      });
+    })();
+  </script>
+
+  <script type="module" crossorigin src="./assets/index-D39giZCc.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-CJZf4zMx.css">
+
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      background: #07090e !important;
+      background-image:
+        radial-gradient(circle at 20% 0%, rgba(255, 107, 53, 0.12) 0%, transparent 45%),
+        radial-gradient(circle at 80% 10%, rgba(99, 102, 241, 0.14) 0%, transparent 50%) !important;
+      color: #f8fafc !important;
+      font-family: 'Inter', system-ui, -apple-system, sans-serif !important;
+      min-height: 100vh;
+    }
+
+    /* Clean Top Navigation */
+    .top-nav {
+      display: flex !important;
+      justify-content: space-between !important;
+      align-items: center !important;
+      padding: 14px 28px !important;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.07) !important;
+      background: rgba(7, 9, 14, 0.75) !important;
+      backdrop-filter: blur(16px) !important;
+    }
+
+    .nav-brand-label {
+      color: #fff !important;
+      font-weight: 800 !important;
+      font-size: 16px !important;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .labs-badge {
+      background: linear-gradient(135deg, #ff6b35, #f97316) !important;
+      color: #fff !important;
+      font-size: 10px !important;
+      padding: 3px 8px !important;
+      border-radius: 6px !important;
+      font-weight: 700 !important;
+      letter-spacing: 0.06em;
+    }
+
+    .nav-links {
+      display: flex !important;
+      align-items: center !important;
+      gap: 12px !important;
+    }
+
+    .nav-pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #e2e8f0;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      text-decoration: none;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .nav-pill-btn:hover {
+      background: rgba(255, 255, 255, 0.12);
+      border-color: rgba(255, 255, 255, 0.2);
+      color: #fff;
+    }
+
+    /* Main Stage & Card Styling */
+    .stage-inner {
+      max-width: 540px !important;
+      margin: 0 auto !important;
+      padding: 36px 20px !important;
+    }
+
+    .splash-title {
+      font-weight: 800 !important;
+      letter-spacing: -0.03em !important;
+      font-size: 30px !important;
+      margin-bottom: 8px !important;
+    }
+
+    .project-copy {
+      color: #94a3b8 !important;
+      font-size: 14px !important;
+      line-height: 1.55 !important;
+    }
+
+    .launch-panel {
+      background: rgba(15, 19, 29, 0.9) !important;
+      border: 1px solid rgba(255, 255, 255, 0.09) !important;
+      border-radius: 18px !important;
+      padding: 24px !important;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6) !important;
+      backdrop-filter: blur(20px) !important;
+    }
+
+    /* Active Relay Status Strip inside Launch Card */
+    .active-relay-strip {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 14px;
+      margin-bottom: 18px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+    }
+
+    .status-pill {
+      font-size: 12px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .status-pill::before {
+      content: "";
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+
+    .status-pill.testing { color: #fbbf24; }
+    .status-pill.testing::before { background: #fbbf24; box-shadow: 0 0 8px #fbbf24; }
+
+    .status-pill.online { color: #34d399; }
+    .status-pill.online::before { background: #34d399; box-shadow: 0 0 8px #34d399; }
+
+    .status-pill.fallback { color: #60a5fa; }
+    .status-pill.fallback::before { background: #60a5fa; box-shadow: 0 0 8px #60a5fa; }
+
+    .switch-link {
+      background: none;
+      border: none;
+      color: #ff6b35;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 4px 8px;
+      border-radius: 6px;
+    }
+
+    .switch-link:hover {
+      background: rgba(255, 107, 53, 0.12);
+    }
+
+    .start-btn {
+      width: 100% !important;
+      padding: 14px 20px !important;
+      font-size: 15px !important;
+      font-weight: 700 !important;
+      border-radius: 12px !important;
+      background: linear-gradient(135deg, #ff6b35, #ea580c) !important;
+      color: #fff !important;
+      border: none !important;
+      cursor: pointer !important;
+      box-shadow: 0 8px 24px rgba(234, 88, 12, 0.35) !important;
+      transition: transform 0.15s ease, box-shadow 0.15s ease !important;
+    }
+
+    .start-btn:hover {
+      transform: translateY(-1px) !important;
+      box-shadow: 0 12px 30px rgba(234, 88, 12, 0.5) !important;
+    }
+
+    .startup-console {
+      margin-top: 20px !important;
+      background: rgba(11, 14, 22, 0.85) !important;
+      border: 1px solid rgba(255, 255, 255, 0.07) !important;
+      border-radius: 14px !important;
+      padding: 14px !important;
+    }
+
+    .console-box {
+      font-family: 'JetBrains Mono', monospace !important;
+      font-size: 11.5px !important;
+      color: #94a3b8 !important;
+    }
+
+    /* Hide redundant Puter notes */
+    .wisp-field, .branding-note, .powered-badge {
+      display: none !important;
+    }
+
+    /* Initial Server Setup Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 99999;
+      background: rgba(4, 6, 10, 0.85);
+      backdrop-filter: blur(18px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      transition: opacity 0.25s ease, visibility 0.25s ease;
+    }
+
+    .modal-backdrop.hidden {
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+    }
+
+    .modal-card {
+      width: 100%;
+      max-width: 460px;
+      background: #0f131d;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 20px;
+      padding: 28px;
+      box-shadow: 0 30px 80px rgba(0, 0, 0, 0.75);
+    }
+
+    .modal-title {
+      font-size: 20px;
+      font-weight: 800;
+      margin: 0 0 6px 0;
+      color: #fff;
+    }
+
+    .modal-subtitle {
+      font-size: 13px;
+      color: #94a3b8;
+      margin: 0 0 20px 0;
+      line-height: 1.5;
+    }
+
+    .relay-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+
+    .relay-option {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 13px 16px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1.5px solid rgba(255, 255, 255, 0.08);
+      cursor: pointer;
+      transition: all 0.15s ease;
+      text-align: left;
+    }
+
+    .relay-option:hover {
+      background: rgba(255, 255, 255, 0.06);
+      border-color: rgba(255, 255, 255, 0.18);
+    }
+
+    .relay-option.active {
+      background: rgba(255, 107, 53, 0.1);
+      border-color: #ff6b35;
+    }
+
+    .relay-info strong {
+      display: block;
+      font-size: 14px;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+
+    .relay-info span {
+      display: block;
+      font-size: 12px;
+      color: #64748b;
+      margin-top: 2px;
+    }
+
+    .relay-tag {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.07);
+      color: #cbd5e1;
+    }
+
+    .relay-option.active .relay-tag {
+      background: #ff6b35;
+      color: #fff;
+    }
+
+    .modal-extra {
+      margin-bottom: 18px;
+    }
+
+    .modal-extra label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: #cbd5e1;
+      margin-bottom: 6px;
+    }
+
+    .modal-extra input {
+      width: 100%;
+      padding: 11px 14px;
+      border-radius: 10px;
+      background: #07090e;
+      border: 1px solid #293245;
+      color: #fff;
+      font-size: 13px;
+      outline: none;
+    }
+
+    .modal-extra input:focus {
+      border-color: #ff6b35;
+    }
+
+    .modal-status {
+      font-size: 12px;
+      min-height: 18px;
+      margin-bottom: 12px;
+      text-align: center;
+      font-weight: 500;
+    }
+
+    .modal-btn {
+      width: 100%;
+      padding: 13px;
+      border-radius: 12px;
+      border: none;
+      background: linear-gradient(135deg, #ff6b35, #ea580c);
+      color: #fff;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      box-shadow: 0 8px 24px rgba(234, 88, 12, 0.35);
+      transition: opacity 0.15s ease;
+    }
+
+    .modal-btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+  </style>
+</head>
+
+<body>
+  <!-- Initial Server Selection Modal (Asks from the start) -->
+  <div id="setup-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-heading">
+    <div class="modal-card">
+      <h2 id="modal-heading" class="modal-title">Choose Network Relay</h2>
+      <p class="modal-subtitle">Select which Wisp proxy server your Firefox VM should route internet traffic through.</p>
+
+      <div class="relay-grid">
+        <button type="button" class="relay-option active" data-mode="render">
+          <div class="relay-info">
+            <strong>BD Private Render Server</strong>
+            <span>wss://bdwispserver.onrender.com</span>
+          </div>
+          <span class="relay-tag">Private</span>
+        </button>
+
+        <button type="button" class="relay-option" data-mode="mercury">
+          <div class="relay-info">
+            <strong>Mercury Public Relay</strong>
+            <span>wss://wisp.mercurywork.shop</span>
+          </div>
+          <span class="relay-tag">Public</span>
+        </button>
+
+        <button type="button" class="relay-option" data-mode="anura">
+          <div class="relay-info">
+            <strong>Anura Public Relay</strong>
+            <span>wss://anura.pro</span>
+          </div>
+          <span class="relay-tag">Public</span>
+        </button>
+
+        <button type="button" class="relay-option" data-mode="custom">
+          <div class="relay-info">
+            <strong>Custom Wisp Server</strong>
+            <span>Enter your own wss:// WebSocket URL</span>
+          </div>
+          <span class="relay-tag">Custom</span>
+        </button>
+      </div>
+
+      <div id="modal-extra-wrap" class="modal-extra">
+        <label id="modal-extra-label" for="modal-extra-input">Render Server Password</label>
+        <input id="modal-extra-input" type="password" placeholder="Enter WISP_PASSWORD..." autocomplete="off" />
+      </div>
+
+      <div id="modal-status" class="modal-status"></div>
+
+      <button type="button" id="modal-continue-btn" class="modal-btn">Connect &amp; Continue</button>
+    </div>
+  </div>
+
+  <!-- Main Firefox Wasm Launcher -->
+  <section id="splash" aria-live="polite">
+    <header class="top-nav">
+      <div class="nav-left">
+        <span class="nav-brand-label">
+          BD Cloud VM <span class="labs-badge">WASM</span>
+        </span>
+      </div>
+      <div class="nav-links">
+        <a class="nav-pill-btn" href="https://bdwispserver.onrender.com/" target="_blank" rel="noreferrer">
+          Server Stats
+        </a>
+        <a class="nav-pill-btn" href="https://github.com/BD1493" target="_blank" rel="noreferrer">
+          GitHub
+        </a>
+      </div>
+    </header>
+
+    <main class="stage">
+      <div id="splash-shell" class="stage-inner" data-phase="loading">
+        <div class="logo-lockup">
+          <span class="logo-tile firefox-tile">
+            <img class="project-logo" src="logo.webp" alt="Firefox" />
+          </span>
+          <span class="logo-x" aria-hidden="true">&times;</span>
+          <span class="logo-tile wasm-tile">
+            <svg class="wasm-mark" viewBox="97.43 0 107.62 107.62" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="WebAssembly">
+              <rect x="97.43" y="0" width="107.62" height="107.62" fill="#fff" />
+              <path fill="#654ff0" transform="translate(-0.21)" d="M163.76,0c0,.19,0,.38,0,.58a12.34,12.34,0,0,1-24.68,0c0-.2,0-.39,0-.58H97.64V107.62H205.26V0ZM149,96.1l-5.24-25.93h-.09L138,96.1h-7.22L122.6,58h7.13l4.88,25.93h.09L140.58,58h6.67l5.28,26.25h.09L158.19,58h7L156.1,96.1Zm39.26,0-2.43-8.48H173l-1.87,8.48H164L173.22,58h11.25l11.21,38.1Z" />
+              <polygon fill="#654ff0" transform="translate(-0.21)" points="177.3 67.39 174.19 81.37 183.87 81.37 180.3 67.39 177.3 67.39" />
+            </svg>
+          </span>
+        </div>
+
+        <h1 id="project-title" class="splash-title">Firefox Cloud VM</h1>
+        <p class="project-copy">
+          Full Gecko browser engine running natively inside WebAssembly.
+        </p>
+
+        <div id="stage-card" class="launch-panel" data-phase="loading">
+          <div class="active-relay-strip">
+            <span id="bd-status" class="status-pill testing">Waiting for server choice...</span>
+            <button type="button" id="change-server-btn" class="switch-link">Change Server</button>
+          </div>
+
+          <div class="panel-loading" aria-label="Loading Firefox">
+            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div id="progress-fill" class="progress-fill"></div>
+            </div>
+            <div class="progress-meta">
+              <span id="progress-phase">Preparing</span>
+              <span id="progress-percent"></span>
+            </div>
+            <p id="splash-status" class="splash-status">Preparing Firefox…</p>
+          </div>
+
+          <div class="panel-ready" aria-label="Launch">
+            <button id="start-btn" type="button" class="start-btn">
+              Launch Firefox
+            </button>
+            <p id="jspi-note" class="jspi-note" hidden></p>
+            <details class="advanced">
+              <summary>Advanced options</summary>
+              <div class="splash-controls">
+                <label class="option-card">
+                  <input type="checkbox" id="opt-gpu" />
+                  <span class="option-copy">
+                    <strong>GPU acceleration</strong>
+                    <span>WebGL-based rendering for web content.</span>
+                  </span>
+                </label>
+                <label class="option-card">
+                  <input type="checkbox" id="opt-jit" />
+                  <span class="option-copy">
+                    <strong>Enable JIT</strong>
+                    <span>Experimental JS → WASM JIT. Expect bugs.</span>
+                  </span>
+                </label>
+                <label class="wisp-field">
+                  <span>Wisp server</span>
+                  <input type="text" id="opt-wisp" spellcheck="false" autocomplete="off" aria-label="Wisp server" />
+                </label>
+              </div>
+            </details>
+          </div>
+        </div>
+
+        <section class="startup-console" aria-label="Startup console">
+          <p class="phase-kicker">Startup log</p>
+          <div id="console-output" class="console-box" role="log" aria-label="Startup console output"></div>
+        </section>
+      </div>
+    </main>
+  </section>
+
+  <canvas id="screen" width="1024" height="768" tabindex="0"></canvas>
+</body>
+
+</html>
